@@ -45,6 +45,7 @@ test('mobile filter, favorite and dark theme; web does not expose key entry',asy
 test('authenticated web: real flow against fake Nexon, cross-device notes, logout and private storage', async ({browser})=>{
   const first=await browser.newContext({viewport:{width:1200,height:850}});
   const second=await browser.newContext({viewport:{width:390,height:844}});
+  for(const context of [first,second])await context.route('https://avatar.example.test/**',route=>route.fulfill({path:'public/icon-192.png',contentType:'image/png'}));
   const a=await first.newPage(),b=await second.newPage();
   async function login(page:typeof a){
     await page.goto('/');
@@ -56,6 +57,8 @@ test('authenticated web: real flow against fake Nexon, cross-device notes, logou
   await login(a);
   await a.getByRole('button',{name:'동기화 ↻',exact:true}).click();
   await expect(a.getByText('캐릭터 2명 연동 완료',{exact:true})).toBeVisible();
+  await expect(a.getByLabel('연동테스트 외형')).toBeVisible();
+  await expect(a.getByText('42.10%',{exact:true})).toHaveCount(2);
   await a.getByRole('button',{name:'연동테스트 상세 정보'}).click();
   await a.getByLabel('관리용 별칭').fill('동기화된 별칭');
   await a.getByLabel('개인 메모').fill('다른 기기에서도 표시');

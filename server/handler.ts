@@ -107,7 +107,7 @@ export function createHandler(config:Config){
       return reply({error:'지원하지 않는 요청입니다.'},400);
     }catch(e){
       if(e instanceof RequestError)return reply({error:e.message},e.status);
-      if(e instanceof ConflictError)return reply({error:'다른 기기에서 변경되었습니다. 다시 불러와 주세요.'},409);
+      if(e instanceof ConflictError){console.warn('Maple Pocket API: storage version conflict after retry');return reply({error:'저장소 변경이 감지되었습니다. 잠시 후 다시 동기화해 주세요.'},409);}
       if(e instanceof NexonError)return reply({error:e.message},e.status===429?429:502);
       // Never include upstream error bodies or environment values in responses/logs.
       console.error('Maple Pocket API: internal storage/request failure');

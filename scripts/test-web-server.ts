@@ -11,7 +11,7 @@ const characters:Character[]=[
   {id:'["test-account","test2"]',accountId:'test-account',ocid:'test2',name:'연동부캐',world:'테스트 월드',job:'비숍',level:250},
 ];
 const handle=createHandler({code:testCode,key:'test-key',store:new MemoryStore(),roster:async()=>characters,
-  enrich:async roster=>({characters:roster.map(c=>({...c,basic:{expRate:42.1,fetchedAt:new Date().toISOString()}})),failed:0})});
+  enrich:async roster=>({characters:roster.map(c=>({...c,basic:{image:"https://avatar.example.test/"+c.ocid+".png",expRate:42.1,fetchedAt:new Date().toISOString()}})),failed:0})});
 const root=resolve('dist');
 const mime:Record<string,string>={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.json':'application/json','.webmanifest':'application/manifest+json','.png':'image/png'};
 createServer(async(req,res)=>{
