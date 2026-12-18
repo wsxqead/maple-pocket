@@ -16,3 +16,4 @@ web-build/
 .DS_Store
 test-results/
 playwright-report/
+.server-build/

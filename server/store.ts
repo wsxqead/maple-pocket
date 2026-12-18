@@ -1,6 +1,6 @@
 import { get, put, BlobPreconditionFailedError } from '@vercel/blob';
-import { EMPTY_COLLECTION } from '../src/model.ts';
-import type { Collection } from '../src/model.ts';
+import { EMPTY_COLLECTION } from '../src/model';
+import type { Collection } from '../src/model';
 
 export class ConflictError extends Error {}
 export interface Snapshot { collection: Collection; etag: string | null }

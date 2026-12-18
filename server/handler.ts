@@ -1,9 +1,9 @@
-import { authenticated, clearCookie, sameOriginMutation, sessionCookie, validAccessCode, verifyCode } from './auth.ts';
-import { ConflictError, updateStore } from './store.ts';
-import type { Store } from './store.ts';
-import { CATEGORIES, freshCollection, isFresh, mergeRoster } from '../src/model.ts';
-import type { Collection, Note } from '../src/model.ts';
-import { enrichRoster, fetchRoster, NexonError } from '../src/nexon.ts';
+import { authenticated, clearCookie, sameOriginMutation, sessionCookie, validAccessCode, verifyCode } from './auth';
+import { ConflictError, updateStore } from './store';
+import type { Store } from './store';
+import { CATEGORIES, freshCollection, isFresh, mergeRoster } from '../src/model';
+import type { Collection, Note } from '../src/model';
+import { enrichRoster, fetchRoster, NexonError } from '../src/nexon';
 
 export type Config={
   code?:string;

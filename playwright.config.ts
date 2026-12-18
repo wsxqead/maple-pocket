@@ -7,7 +7,7 @@ export default defineConfig({
     launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE ? {executablePath:process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE} : {}
   },
   webServer: {
-    command: 'npm run build:web && node --experimental-strip-types scripts/test-web-server.ts',
+    command: 'npm run build:web && npm run build:server-test && node .server-build/scripts/test-web-server.js',
     url: 'http://127.0.0.1:4173',
     reuseExistingServer: true,
     timeout: 120000

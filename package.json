@@ -9,10 +9,11 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "npm run build:server-test && node --test .server-build/tests/*.test.js",
     "build:web": "expo export --platform web && node scripts/pwa.mjs",
     "test:web": "playwright test",
-    "build:android-bundle": "expo export --platform android --output-dir dist/android"
+    "build:android-bundle": "expo export --platform android --output-dir dist/android",
+    "build:server-test": "tsc -p tsconfig.server-test.json"
   },
   "dependencies": {
     "@expo/metro-runtime": "~6.1.2",
