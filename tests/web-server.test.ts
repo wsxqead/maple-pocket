@@ -78,3 +78,36 @@ test('upstream bad key does not present as app logout',async()=>{
 test('logout expires the HttpOnly cookie',async()=>{
  const h=createHandler(config());const cookie=await login(h);const r=await h(req({action:'logout'},cookie));assert.equal(r.status,200);assert.match(r.headers.get('set-cookie')!,/Max-Age=0/);
 });
+
+test('repeat same roster sync only fetches missing or stale details',async()=>{
+ const c=config();let calls=0;const original=c.enrich;
+ c.enrich=async characters=>{calls+=characters.length;return original(characters);};
+ const h=createHandler(c),cookie=await login(h);
+ let r=await h(req({action:'refresh'},cookie)),data=await r.json();
+ await h(req({action:'details',ids:[first.id],syncedAt:data.collection.syncedAt},cookie));
+ assert.equal(calls,1);
+ r=await h(req({action:'refresh'},cookie));data=await r.json();
+ r=await h(req({action:'details',ids:[first.id,second.id],syncedAt:data.collection.syncedAt},cookie));
+ assert.equal(r.status,200);data=await r.json();
+ assert.equal(calls,2);
+ assert.equal(data.collection.characters.filter((x:Character)=>x.basic?.expRate===55).length,2);
+ r=await h(req({action:'details',ids:[first.id,second.id],syncedAt:data.collection.syncedAt},cookie));
+ assert.equal(r.status,200);assert.equal(calls,2);
+});
+test('rate-limit cooldown is shared across sessions and retains successful details',async()=>{
+ const c=config();let rosterCalls=0,detailCalls=0;
+ c.roster=async()=>{rosterCalls++;return[first,second];};
+ const h=createHandler({...c,enrich:async characters=>{
+   detailCalls++;return{characters:characters.map((x,i)=>i===0?{...x,basic:{expRate:55,fetchedAt:new Date().toISOString()}}:x),failed:0,deferred:1,blocked:'rate-limit',retryAfterMs:40_000};
+ }});
+ const a=await login(h),b=await login(h);
+ let r=await h(req({action:'refresh'},a)),data=await r.json();
+ r=await h(req({action:'details',ids:[first.id,second.id],syncedAt:data.collection.syncedAt},a));data=await r.json();
+ assert.equal(data.blocked,'rate-limit');assert.equal(data.deferred,1);
+ assert.equal(data.collection.characters[0].basic.expRate,55);
+ r=await h(req({action:'refresh'},b));data=await r.json();
+ assert.equal(rosterCalls,1);
+ r=await h(req({action:'details',ids:[first.id,second.id],syncedAt:data.collection.syncedAt},b));data=await r.json();
+ assert.equal(data.blocked,'rate-limit');assert.equal(data.deferred,1);assert.equal(detailCalls,1);
+ assert.equal(data.collection.characters[0].basic.expRate,55);
+});

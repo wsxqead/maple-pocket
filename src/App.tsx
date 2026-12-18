@@ -5,9 +5,10 @@ import {
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { initialState } from './demo';
-import { CATEGORIES, EMPTY_NOTE, filterCharacters, freshCollection, getStats, mergeRoster, noteFor, validateTargetLevel } from './model';
+import { CATEGORIES, EMPTY_NOTE, filterCharacters, freshCollection, getStats, mergeRoster, noteFor, validateTargetLevel, pendingDetails, remainingDetailPause } from './model';
 import type { Category, Character, Collection, Note, SavedState, Sort } from './model';
-import { enrichRoster, fetchRoster } from './nexon';
+import { enrichRoster, fetchRoster, DEFAULT_RATE_PAUSE_MS } from './nexon';
+import type { DetailSummary, DetailReason } from './nexon';
 import { readKey, readState, removeKey, writeKey, writeState } from './storage';
 import { detailsWeb, getWebSession, loginWeb, logoutWeb, refreshWeb, saveWebNote, WebApiError } from './web-api';
 import { EMPTY_COLLECTION } from './model';
@@ -31,6 +32,19 @@ const CATEGORY_BG: Record<Category, string> = {
   '미분류':'#73847C','본캐':'#C78439','부캐':'#8078B8','보스돌이':'#B96D64','유니온':'#4B9B73','육성 예정':'#518BA7'
 };
 const formatTime = (value: string | null) => value ? new Date(value).toLocaleString('ko-KR', {dateStyle:'short', timeStyle:'short'}) : '아직 동기화하지 않음';
+const REASON_TEXT:Record<DetailReason,string>={'rate-limit':'API 호출 한도','permission':'API 키 또는 권한','invalid':'조회 불가 캐릭터','preparing':'데이터 준비 중','maintenance':'넥슨 점검','network':'네트워크 오류','upstream':'넥슨 응답 오류','timeout':'요청 시간 초과'};
+function syncMessage(total:number,summary:DetailSummary){
+  if(!summary.failed&&!summary.deferred&&!summary.blocked)return '캐릭터 '+total+'명 연동 완료';
+  const reasonList=Object.entries(summary.reasons??{}).map(([reason,count])=>REASON_TEXT[reason as DetailReason]+' '+count+'명');
+  const parts=['목록 '+total+'명 완료'];
+  if(summary.failed)parts.push('상세 조회 실패 '+summary.failed+'명'+(reasonList.length?' ('+reasonList.join(', ')+')':''));
+  if(summary.deferred)parts.push('조회 보류 '+summary.deferred+'명');
+  if(summary.blocked)parts.push(REASON_TEXT[summary.blocked]);
+  if(summary.blocked==='rate-limit')parts.push('약 '+Math.max(1,Math.ceil((summary.retryAfterMs??DEFAULT_RATE_PAUSE_MS)/1000))+'초 후 다시 동기화 (일일 한도는 별도)');
+  else if(summary.blocked==='permission')parts.push('API Key 확인');
+  else parts.push('최근 성공한 정보는 유지됩니다');
+  return parts.join(' · ');
+}
 
 function Button({label, onPress, p, secondary, disabled}: {label:string; onPress:()=>void; p:Palette; secondary?:boolean; disabled?:boolean}) {
   return <Pressable accessibilityRole="button" disabled={disabled} onPress={onPress} style={({pressed})=>[styles.button, {backgroundColor: secondary ? p.soft : p.accent, opacity: disabled ? .45 : pressed ? .75 : 1}]}>
@@ -245,40 +259,51 @@ function Pocket() {
       const result=await refreshWeb();
       let current=result.collection;
       setState(s=>({...s,mode:'live',live:current}));resetFilters();setSettings(false);
-      const ids=current.characters.map(c=>c.id);const syncedAt=current.syncedAt;
-      let failed=0,done=0;
+      const ids=pendingDetails(current.characters).map(c=>c.id);const syncedAt=current.syncedAt;
+      const summary:DetailSummary={failed:0,deferred:0,reasons:{}};
+      const pause=remainingDetailPause(current);
+      if(pause>0){setMessage(syncMessage(current.characters.length,{failed:0,deferred:ids.length,blocked:'rate-limit',retryAfterMs:pause}));return;}
+      let done=0;
       if(syncedAt){
         for(let i=0;i<ids.length;i+=12){
           const chunk=ids.slice(i,i+12);
-          setProgress('외형과 경험치 조회 중 · '+done+'/'+ids.length);
+          setProgress('외형과 경험치 조회 중 · '+done+'/'+ids.length+' (기존 조회 결과 유지)');
           const part=await detailsWeb(chunk,syncedAt);
-          current=part.collection;failed+=part.failed;done+=chunk.length;
+          current=part.collection;
+          summary.failed+=part.failed;summary.deferred=(summary.deferred??0)+(part.deferred??0);
+          for(const [reason,count] of Object.entries(part.reasons??{})){const k=reason as DetailReason;summary.reasons![k]=(summary.reasons![k]??0)+count;}
+          done+=chunk.length;
           const latest=current;setState(s=>({...s,live:latest}));
-          // Stop sending detail requests if an entire batch failed, e.g. API quota.
-          if(part.failed===chunk.length){failed+=ids.length-done;break;}
+          if(part.blocked){
+            summary.blocked=part.blocked;summary.retryAfterMs=part.retryAfterMs;
+            summary.deferred+=ids.length-done;break;
+          }
         }
       }
-      setMessage(failed?'목록 '+ids.length+'명 완료 · 상세 정보 '+failed+'명 조회 실패 (다시 동기화 가능)':'캐릭터 '+ids.length+'명 연동 완료');
+      setMessage(syncMessage(current.characters.length,summary)+(ids.length===0&&current.characters.length?' · 최근 상세 정보 재사용':''));
     }catch(e){showWebError(e);}
     finally{lock.current=false;setBusy(false);setProgress('');}
   }
   async function sync(secret:string,connect=false){
     if(lock.current||Platform.OS==='web')return;
     if(!secret.trim()){setMessage('API Key를 먼저 등록해 주세요.');setSettings(true);return;}
+    const pause=remainingDetailPause(state.live);if(!connect&&pause>0){setMessage(syncMessage(state.live.characters.length,{failed:0,deferred:pendingDetails(state.live.characters).length,blocked:'rate-limit',retryAfterMs:pause}));return;}
     lock.current=true;setBusy(true);setMessage('');setProgress('캐릭터 목록 조회 중…');
     try{
       const roster=await fetchRoster(secret);
       if(connect){await writeKey(secret);setKey(secret);setKeyInput('');}
       const syncedAt=new Date().toISOString();
-      setState(s=>({...s,mode:'live',live:mergeRoster(s.live,roster,syncedAt)}));
+      const cached=mergeRoster(connect?{...state.live,detailPauseUntil:undefined}:state.live,roster,syncedAt);
+      setState(s=>({...s,mode:'live',live:cached}));
       resetFilters();setSettings(false);
+      const pending=pendingDetails(cached.characters);
       setProgress('외형과 경험치 조회 중…');
-      const result=await enrichRoster(roster,secret,(done,total)=>setProgress(`외형과 경험치 조회 중 · ${done}/${total}`));
+      const result=await enrichRoster(pending,secret,(done,total)=>setProgress(`외형과 경험치 조회 중 · ${done}/${total}`));
       setState(s=>{
         const details=new Map(result.characters.map(c=>[c.id,c.basic]));
-        return {...s,live:{...s.live,characters:s.live.characters.map(c=>({...c,basic:details.get(c.id)??c.basic}))}};
+        return {...s,live:{...s.live,...(result.blocked==='rate-limit'?{detailPauseUntil:new Date(Date.now()+(result.retryAfterMs??DEFAULT_RATE_PAUSE_MS)).toISOString()}:{}),characters:s.live.characters.map(c=>({...c,basic:details.get(c.id)??c.basic}))}};
       });
-      setMessage(result.failed?`캐릭터 ${roster.length}명 연동 완료 · 상세 정보 ${result.failed}명 조회 실패 (다시 동기화할 수 있습니다)`:`캐릭터 ${roster.length}명 연동 완료`);
+      setMessage(syncMessage(roster.length,result));
     }catch(e){setMessage(e instanceof Error?e.message:'동기화에 실패했습니다.');}
     finally{lock.current=false;setBusy(false);setProgress('');}
   }

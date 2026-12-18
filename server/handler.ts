@@ -1,9 +1,9 @@
 import { authenticated, clearCookie, sameOriginMutation, sessionCookie, validAccessCode, verifyCode } from './auth';
 import { ConflictError, updateStore } from './store';
 import type { Store } from './store';
-import { CATEGORIES, freshCollection, isFresh, mergeRoster } from '../src/model';
+import { CATEGORIES, freshCollection, isFresh, mergeRoster, needsBasicRefresh, remainingDetailPause } from '../src/model';
 import type { Collection, Note } from '../src/model';
-import { enrichRoster, fetchRoster, NexonError } from '../src/nexon';
+import { enrichRoster, fetchRoster, NexonError, DEFAULT_RATE_PAUSE_MS, detailReason } from '../src/nexon';
 
 export type Config={
   code?:string;
@@ -69,8 +69,18 @@ export function createHandler(config:Config){
       if(body.action==='logout')return reply({authenticated:false},200,clearCookie(request));
       if(!authenticated(request,code))return reply({error:'다시 로그인해 주세요.'},401);
       if(body.action==='refresh'){
+        const cached=await store!.read();
+        if(remainingDetailPause(cached.collection)>0)return reply({collection:freshCollection(cached.collection)});
         const requestedAt=new Date().toISOString();
-        const characters=await roster(key);
+        let characters;
+        try{characters=await roster(key);}
+        catch(e){
+          if(!(e instanceof NexonError)||detailReason(e)!=='rate-limit')throw e;
+          const pauseUntil=new Date(Date.now()+Math.max(DEFAULT_RATE_PAUSE_MS,e.retryAfterMs??0)).toISOString();
+          const collection=await updateStore(store!,c=>({...c,detailPauseUntil:c.detailPauseUntil&&c.detailPauseUntil>pauseUntil?c.detailPauseUntil:pauseUntil}));
+          console.warn('Maple Pocket API: roster lookup rate limit');
+          return reply({collection:freshCollection(collection)});
+        }
         if(characters.length>1000)return reply({error:'캐릭터 목록이 너무 큽니다.'},422);
         const collection=await updateStore(store!,c=>{
           // A newer refresh has already committed; return its data instead of overwriting it.
@@ -86,13 +96,23 @@ export function createHandler(config:Config){
         const set=new Set(ids);
         const selected=snapshot.collection.characters.filter(c=>set.has(c.id));
         if(selected.length!==set.size)return reply({error:'등록된 캐릭터만 조회할 수 있습니다.'},400);
-        const result=await enrich(selected,key);
+        const pending=selected.filter(c=>needsBasicRefresh(c));
+        const pause=remainingDetailPause(snapshot.collection);
+        if(pause>0)return reply({collection:freshCollection(snapshot.collection),failed:0,deferred:pending.length,blocked:'rate-limit',retryAfterMs:pause});
+        if(!pending.length)return reply({collection:freshCollection(snapshot.collection),failed:0,deferred:0});
+        const result=await enrich(pending,key);
         const detailMap=new Map(result.characters.map(c=>[c.id,c.basic]));
+        const pauseUntil=result.blocked==='rate-limit'?new Date(Date.now()+Math.max(DEFAULT_RATE_PAUSE_MS,result.retryAfterMs??0)).toISOString():undefined;
         const collection=await updateStore(store!,c=>{
           assertCurrent(c,body.syncedAt);
-          return {...c,characters:c.characters.map(c=>({...c,basic:detailMap.get(c.id)??c.basic}))};
+          // Never replace newer successful details from another device.
+          return {...c,...(pauseUntil?{detailPauseUntil:c.detailPauseUntil&&c.detailPauseUntil>pauseUntil?c.detailPauseUntil:pauseUntil}:{}),characters:c.characters.map(c=>{
+            const detail=detailMap.get(c.id);
+            return detail&&(!c.basic||detail.fetchedAt>=c.basic.fetchedAt)?{...c,basic:detail}:c;
+          })};
         });
-        return reply({collection:freshCollection(collection),failed:result.failed});
+        if(result.failed||result.blocked)console.warn('Maple Pocket API: detail lookup summary',JSON.stringify({failed:result.failed,deferred:result.deferred??0,blocked:result.blocked,reasons:result.reasons}));
+        return reply({collection:freshCollection(collection),failed:result.failed,deferred:result.deferred??0,blocked:result.blocked,reasons:result.reasons,retryAfterMs:result.retryAfterMs});
       }
       if(body.action==='note'){
         const id=body.id;

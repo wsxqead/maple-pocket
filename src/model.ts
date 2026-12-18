@@ -24,11 +24,25 @@ export type Collection = {
   characters: Character[];
   notes: Record<string, Note>;
   syncedAt: string | null;
+  detailPauseUntil?: string;
 };
 export type SavedState = { version: 1; mode: 'demo' | 'live'; theme: 'light' | 'dark'; demo: Collection; live: Collection };
 export const EMPTY_NOTE: Note = { alias: '', category: '미분류', memo: '', favorite: false };
 export const EMPTY_COLLECTION: Collection = { characters: [], notes: {}, syncedAt: null };
 export const MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const DETAIL_REFRESH_MS = 15 * 60 * 1000;
+export function needsBasicRefresh(c:Character,now=Date.now()):boolean {
+  const fetched=Date.parse(c.basic?.fetchedAt??'');
+  return !Number.isFinite(fetched)||fetched>now||now-fetched>=DETAIL_REFRESH_MS;
+}
+export function pendingDetails(characters:Character[],now=Date.now()):Character[] {
+  // First finish missing details, then update older successful results.
+  return characters.filter(c=>needsBasicRefresh(c,now)).sort((a,b)=>Number(!!a.basic)-Number(!!b.basic));
+}
+export function remainingDetailPause(c:Collection,now=Date.now()):number{
+  const until=Date.parse(c.detailPauseUntil??'');
+  return Number.isFinite(until)?Math.max(0,until-now):0;
+}
 export function isFresh(date: string | null | undefined, now = Date.now()): boolean {
   if (!date) return false;
   const time = Date.parse(date);
@@ -44,6 +58,7 @@ export function noteFor(collection: Collection, id: string): Note {
 export function mergeRoster(previous: Collection, characters: Character[], syncedAt: string): Collection {
   const old = new Map(previous.characters.map(c => [c.id, c]));
   return {
+    ...previous,
     notes: previous.notes,
     syncedAt,
     characters: characters.map(c => {

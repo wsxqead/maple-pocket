@@ -1,8 +1,25 @@
 import type { Character } from './model.ts';
 const BASE = 'https://open.api.nexon.com/maplestory/v1';
+export const DETAIL_REQUEST_SPACING_MS=350;
+export const DEFAULT_RATE_PAUSE_MS=30_000;
+export type DetailReason='rate-limit'|'permission'|'invalid'|'preparing'|'maintenance'|'network'|'upstream'|'timeout';
+export type DetailSummary={failed:number;deferred?:number;blocked?:DetailReason;reasons?:Partial<Record<DetailReason,number>>;retryAfterMs?:number};
 export class NexonError extends Error {
-  readonly status?: number;
-  constructor(message: string, status?: number) { super(message); this.name = 'NexonError'; this.status = status; }
+  constructor(message:string,readonly status?:number,readonly code?:string,readonly retryAfterMs?:number){super(message);this.name='NexonError';}
+}
+export function detailReason(error:unknown):DetailReason {
+  if(!(error instanceof NexonError))return 'network';
+  if(error.status===429||error.code==='OPENAPI00007')return 'rate-limit';
+  if(error.status===401||error.status===403||['OPENAPI00005','OPENAPI00006'].includes(error.code??''))return 'permission';
+  if(error.code==='OPENAPI00003'||error.code==='OPENAPI00004'||error.status===404)return 'invalid';
+  if(error.code==='OPENAPI00009')return 'preparing';
+  if(error.status===503||['OPENAPI00010','OPENAPI00011','OPENAPI000010','OPENAPI000011'].includes(error.code??''))return 'maintenance';
+  return error.status===undefined?'network':'upstream';
+}
+function parseRetryAfter(value:string|null):number|undefined {
+  if(!value)return undefined;
+  const ms=/^\d+$/.test(value)?Number(value)*1000:Date.parse(value)-Date.now();
+  return Number.isFinite(ms)&&ms>0?Math.min(ms,24*60*60*1000):undefined;
 }
 type Obj = Record<string, unknown>;
 function object(data: unknown): Obj {
@@ -63,11 +80,20 @@ async function request(path: string, key: string, params?: Record<string, string
   try {
     const response = await fetch(BASE + path + query, { headers: { 'x-nxopen-api-key': key.trim() }, signal: abort.signal });
     if (!response.ok) {
-      const message = response.status === 401 || response.status === 403
-        ? 'API Key를 확인해 주세요. 본인 계정에서 발급한 키가 필요합니다.'
-        : response.status === 429 ? 'API 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.'
-        : '넥슨 API 조회에 실패했습니다. (HTTP ' + response.status + ')';
-      throw new NexonError(message, response.status);
+      // Only keep the documented error identifier, never the upstream error body.
+      let code:string|undefined;
+      try{
+        const raw=await response.json();
+        const name=raw?.error?.name;
+        if(typeof name==='string'&&/^OPENAPI[0-9]{5,6}$/.test(name))code=name;
+      }catch{}
+      const reason=detailReason(new NexonError('',response.status,code));
+      const message=reason==='permission'?'API Key 또는 조회 권한을 확인해 주세요.'
+        :reason==='rate-limit'?'넥슨 API 조회 한도에 도달했습니다. 잠시 후 다시 시도해 주세요.'
+        :reason==='preparing'?'넥슨에서 캐릭터 정보를 준비 중입니다.'
+        :reason==='maintenance'?'넥슨 API 점검 중입니다.'
+        :'넥슨 API 조회에 실패했습니다. (HTTP '+response.status+')';
+      throw new NexonError(message,response.status,code,parseRetryAfter(response.headers.get('retry-after')));
     }
     return await response.json();
   } catch (error) {
@@ -83,30 +109,34 @@ export async function fetchBasic(key: string, ocid: string) {
   return parseBasic(await request('/character/basic', key, { ocid }));
 }
 export async function enrichRoster(
-  characters: Character[], key: string,
-  onProgress?: (done: number, total: number) => void,
-  getBasic: typeof fetchBasic = fetchBasic
-): Promise<{characters: Character[]; failed: number}> {
-  let index = 0;
-  let done = 0;
-  let stop = false;
-  let failed = 0;
-  const result = [...characters];
-  async function worker() {
-    while (!stop && index < characters.length) {
-      const i = index++;
-      const c = characters[i]!;
-      try {
-        result[i] = { ...c, basic: await getBasic(key, c.ocid) };
-      } catch (e) {
-        failed++;
-        if (e instanceof NexonError && (e.status === 429 || e.status === 401 || e.status === 403)) stop = true;
-      } finally {
-        done++;
-        onProgress?.(done, characters.length);
+  characters:Character[], key:string,
+  onProgress?:(done:number,total:number)=>void,
+  getBasic:typeof fetchBasic=fetchBasic,
+  wait:(ms:number)=>Promise<void>=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+):Promise<{characters:Character[]}&DetailSummary>{
+  const result=[...characters];
+  const reasons:Partial<Record<DetailReason,number>>={};
+  const started=Date.now();
+  let failed=0,deferred=0,blocked:DetailReason|undefined,retryAfterMs:number|undefined;
+  for(let i=0;i<characters.length;i++){
+    // Sequential spacing also keeps requests crossing batch boundaries under
+    // development-key limits. Preserve time for persisting the successful batch.
+    if(Date.now()-started>=85_000){blocked='timeout';deferred=characters.length-i;break;}
+    await wait(DETAIL_REQUEST_SPACING_MS);
+    const c=characters[i]!;
+    try{
+      result[i]={...c,basic:await getBasic(key,c.ocid)};
+      onProgress?.(i+1,characters.length);
+    }catch(error){
+      const reason=detailReason(error);
+      if(reason==='rate-limit'||reason==='permission'||reason==='maintenance'){
+        blocked=reason;deferred=characters.length-i;
+        if(reason==='rate-limit')retryAfterMs=Math.max(DEFAULT_RATE_PAUSE_MS,error instanceof NexonError?error.retryAfterMs??0:0);
+        break;
       }
+      failed++;reasons[reason]=(reasons[reason]??0)+1;
+      onProgress?.(i+1,characters.length);
     }
   }
-  await Promise.all(Array.from({length: Math.min(3, characters.length)}, worker));
-  return { characters: result, failed: failed + characters.length - done };
+  return {characters:result,failed,deferred,blocked,reasons,retryAfterMs};
 }

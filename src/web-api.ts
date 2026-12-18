@@ -1,4 +1,5 @@
 import type { Collection, Note } from './model';
+import type { DetailSummary } from './nexon';
 export type WebSession={configured:boolean;authenticated:boolean;collection?:Collection};
 export class WebApiError extends Error{
   readonly status:number;
@@ -19,5 +20,5 @@ export const getWebSession=()=>api<WebSession>();
 export const loginWeb=(code:string)=>api<WebSession>({action:'login',code});
 export const logoutWeb=()=>api<{authenticated:boolean}>({action:'logout'});
 export const refreshWeb=()=>api<{collection:Collection}>({action:'refresh'});
-export const detailsWeb=(ids:string[],syncedAt:string)=>api<{collection:Collection;failed:number}>({action:'details',ids,syncedAt});
+export const detailsWeb=(ids:string[],syncedAt:string)=>api<{collection:Collection}&DetailSummary>({action:'details',ids,syncedAt});
 export const saveWebNote=(id:string,note:Note)=>api<{collection:Collection}>({action:'note',id,note});

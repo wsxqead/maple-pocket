@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeDemo } from '../src/demo.ts';
-import { filterCharacters, freshCollection, getStats, isFresh, MAX_AGE_MS, mergeRoster, validateTargetLevel } from '../src/model.ts';
-import { enrichRoster, fetchRoster, fetchBasic, NexonError, parseBasic, parseRoster } from '../src/nexon.ts';
+import { filterCharacters, freshCollection, getStats, isFresh, MAX_AGE_MS, mergeRoster, validateTargetLevel, pendingDetails, DETAIL_REFRESH_MS } from '../src/model.ts';
+import { enrichRoster, fetchRoster, fetchBasic, NexonError, parseBasic, parseRoster, DETAIL_REQUEST_SPACING_MS } from '../src/nexon.ts';
 test('roster flattens multiple maple accounts and deduplicates account/ocid',()=>{
   const character = {ocid:'id1',character_name:'test',world_name:'루나',character_class:'비숍',character_level:260};
   const list=parseRoster({account_list:[{account_id:'a',character_list:[character,character]},{account_id:'b',character_list:[character]}]});
@@ -87,18 +87,19 @@ test('invalid key and rate-limit get safe messages',async()=>{
     }
   } finally {globalThis.fetch=original;}
 });
-test('detail enrichment limits concurrent reads, does not discard partial results',async()=>{
+test('detail enrichment serializes and spaces reads, does not discard partial results',async()=>{
   const roster=makeDemo().characters;
   let active=0;
   let maximum=0;
-  let done=0;
+  let done=0;const waits:number[]=[];
   const result=await enrichRoster(roster,'key',(d)=>done=d,async(_key,ocid)=>{
     active++;maximum=Math.max(maximum,active);
     await new Promise(r=>setTimeout(r,3));active--;
     if(ocid==='demo-1')throw new NexonError('test',500);
     return {expRate:50,fetchedAt:new Date().toISOString()};
-  });
-  assert.equal(maximum,3);
+  },async ms=>{waits.push(ms);});
+  assert.equal(maximum,1);
+  assert.deepEqual(waits,Array(10).fill(DETAIL_REQUEST_SPACING_MS));
   assert.equal(done,10);
   assert.equal(result.failed,1);
   assert.equal(result.characters[0]!.basic?.expRate,50);
@@ -107,8 +108,28 @@ test('rate-limit stops new detail requests',async()=>{
   let calls=0;
   const roster=makeDemo().characters;
   const result=await enrichRoster(roster,'key',undefined,async()=>{
-    calls++;throw new NexonError('limit',429);
-  });
-  assert.ok(calls<=3);
-  assert.equal(result.failed,roster.length);
+    calls++;if(calls===3)throw new NexonError('limit',429,'OPENAPI00007',45_000);
+    return {expRate:42,fetchedAt:new Date().toISOString()};
+  },async()=>{});
+  assert.equal(calls,3);
+  assert.equal(result.failed,0);
+  assert.equal(result.deferred,roster.length-2);
+  assert.equal(result.blocked,'rate-limit');
+  assert.equal(result.retryAfterMs,45_000);
+  assert.equal(result.characters.filter(c=>c.basic?.expRate===42).length,2);
+});
+
+test('pending details omit recently successful lookups and prioritize missing over stale',()=>{
+  const now=Date.now(),roster=makeDemo().characters;
+  const recent={...roster[0]!,basic:{fetchedAt:new Date(now-10_000).toISOString()}};
+  const stale={...roster[1]!,basic:{fetchedAt:new Date(now-DETAIL_REFRESH_MS).toISOString()}};
+  const missing={...roster[2]!,basic:undefined};
+  assert.deepEqual(pendingDetails([recent,stale,missing],now).map(c=>c.id),[missing.id,stale.id]);
+});
+test('documented Nexon error codes are distinguished without exposing upstream message',async()=>{
+  const original=globalThis.fetch;
+  try{
+    globalThis.fetch=async()=>new Response(JSON.stringify({error:{name:'OPENAPI00009',message:'PRIVATE upstream body'}}),{status:400});
+    await assert.rejects(fetchBasic('secret','character'),e=>e instanceof NexonError&&e.code==='OPENAPI00009'&&!e.message.includes('PRIVATE'));
+  }finally{globalThis.fetch=original;}
 });
