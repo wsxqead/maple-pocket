@@ -1,6 +1,6 @@
 {
   "name": "maple-pocket",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "main": "index.ts",
   "scripts": {
@@ -10,12 +10,13 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "build:web": "expo export --platform web",
+    "build:web": "expo export --platform web && node scripts/pwa.mjs",
     "test:web": "playwright test",
     "build:android-bundle": "expo export --platform android --output-dir dist/android"
   },
   "dependencies": {
     "@expo/metro-runtime": "~6.1.2",
+    "@vercel/blob": "^2.9.0",
     "expo": "~54.0.38",
     "expo-secure-store": "~15.0.8",
     "expo-sqlite": "~16.0.10",

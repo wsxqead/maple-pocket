@@ -9,6 +9,8 @@ import { CATEGORIES, EMPTY_NOTE, filterCharacters, freshCollection, getStats, me
 import type { Category, Character, Collection, Note, SavedState, Sort } from './model';
 import { enrichRoster, fetchRoster } from './nexon';
 import { readKey, readState, removeKey, writeKey, writeState } from './storage';
+import { detailsWeb, getWebSession, loginWeb, logoutWeb, refreshWeb, saveWebNote, WebApiError } from './web-api';
+import { EMPTY_COLLECTION } from './model';
 
 const light = {
   bg: '#F5F4EF', panel: '#FFFFFF', soft: '#F0F2EB', ink: '#23352C', muted: '#68786F',
@@ -86,13 +88,16 @@ function CharacterCard({c,note,p,onOpen,onFavorite,accountLabel}:{c:Character;no
   </View>;
 }
 
-function Detail({character:c,note,p,onClose,onSave}:{character:Character;note:Note;p:Palette;onClose:()=>void;onSave:(n:Note)=>void}) {
+function Detail({character:c,note,p,onClose,onSave}:{character:Character;note:Note;p:Palette;onClose:()=>void;onSave:(n:Note)=>Promise<boolean>}) {
   const [editable,setEditable]=useState<Note>({...note});
   const [target,setTarget]=useState(note.targetLevel?.toString()??'');
   const [error,setError]=useState('');
-  function save() {
-    try { onSave({...editable,alias:editable.alias.trim(),memo:editable.memo.trim(),targetLevel:validateTargetLevel(target)}); }
+  const [saving,setSaving]=useState(false);
+  async function save() {
+    if(saving)return;
+    try { setSaving(true);setError('');const ok=await onSave({...editable,alias:editable.alias.trim(),memo:editable.memo.trim(),targetLevel:validateTargetLevel(target)});if(!ok)setError('저장하지 못했습니다. 잠시 후 다시 시도해 주세요.'); }
     catch(e){setError(e instanceof Error?e.message:'저장하지 못했습니다.');}
+    finally{setSaving(false);}
   }
   return <Panel p={p} onClose={onClose} title="캐릭터 상세">
     <View style={[styles.detailHero,{backgroundColor:p.soft}]}>
@@ -118,7 +123,7 @@ function Detail({character:c,note,p,onClose,onSave}:{character:Character;note:No
       <Text style={{color:p.orange,fontSize:21}}>{editable.favorite?'★':'☆'}</Text><Text style={{color:p.ink,fontSize:14}}>즐겨찾기</Text>
     </Pressable>
     {!!error&&<Text style={{color:p.danger,fontSize:13}}>{error}</Text>}
-    <Button p={p} label="저장하기" onPress={save}/>
+    <Button p={p} label={saving?"저장 중…":"저장하기"} onPress={save} disabled={saving}/>
   </Panel>;
 }
 function Panel({p,title,onClose,children}:{p:Palette;title:string;onClose:()=>void;children:React.ReactNode}) {
@@ -141,6 +146,9 @@ function Pocket() {
   const [storageReady,setStorageReady]=useState(false);
   const [key,setKey]=useState<string|null>(null);
   const [keyInput,setKeyInput]=useState('');
+  const [webConfigured,setWebConfigured]=useState(false);
+  const [webAuthenticated,setWebAuthenticated]=useState(false);
+  const [accessCode,setAccessCode]=useState('');
   const [busy,setBusy]=useState(false);
   const lock=useRef(false);
   const saveQueue=useRef(Promise.resolve());
@@ -171,9 +179,10 @@ function Pocket() {
   const goalCount=goals.filter(c=>c.level>=(noteFor(collection,c.id).targetLevel??Infinity)).length;
   useEffect(()=>{
     let active=true;
-    Promise.all([readState(),readKey()]).then(([saved,secret])=>{
+    Promise.all([readState(),readKey(),Platform.OS==='web'?getWebSession().catch(()=>null):Promise.resolve(null)]).then(([saved,secret,session])=>{
       if(!active)return;
-      if(saved) setState(Platform.OS==='web'?{...saved,mode:'demo'}:{...saved,live:freshCollection(saved.live)});
+      if(saved) setState(Platform.OS==='web'?{...saved,mode:'demo',live:EMPTY_COLLECTION}:{...saved,live:freshCollection(saved.live)});
+      if(session){setWebConfigured(session.configured);setWebAuthenticated(session.authenticated);if(session.authenticated&&session.collection)setState(s=>({...s,mode:'live',live:session.collection!}));}
       setKey(secret);
       setStorageReady(true);
     }).catch(()=>{if(active)setStorageError('저장 데이터를 불러오지 못했습니다. 앱을 다시 시작한 후 확인해 주세요.');})
@@ -186,7 +195,73 @@ function Pocket() {
   },[state,loaded,storageReady]);
   function resetFilters(){setQuery('');setWorld('');setAccount('');setCategory('전체');setFavorites(false);setSort('level-desc');setSelected(null);setScreen('roster');}
   function switchMode(mode:SavedState['mode']){if(lock.current)return;setState(s=>({...s,mode}));resetFilters();setMessage('');setSettings(false);}
-  function updateNote(id:string,note:Note){setState(s=>({...s,[s.mode]:{...s[s.mode],notes:{...s[s.mode].notes,[id]:note}}}));}
+  function clearWebSession(){setWebAuthenticated(false);setAccessCode('');setState(s=>({...s,mode:'demo',live:EMPTY_COLLECTION}));resetFilters();}
+  function showWebError(e:unknown){
+    if(e instanceof WebApiError&&e.status===401){clearWebSession();setSettings(true);}
+    setMessage(e instanceof Error?e.message:'웹 서버 요청에 실패했습니다.');
+  }
+  async function updateNote(id:string,note:Note):Promise<boolean>{
+    if(state.mode==='live'&&Platform.OS==='web'){
+      if(lock.current)return false;
+      lock.current=true;setBusy(true);
+      try{const result=await saveWebNote(id,note);setState(s=>({...s,live:result.collection}));return true;}
+      catch(e){showWebError(e);return false;}
+      finally{lock.current=false;setBusy(false);}
+    }
+    setState(s=>({...s,[s.mode]:{...s[s.mode],notes:{...s[s.mode].notes,[id]:note}}}));return true;
+  }
+  async function signInWeb(){
+    if(lock.current||!accessCode)return;
+    lock.current=true;setBusy(true);setMessage('');
+    try{
+      const session=await loginWeb(accessCode.trim());
+      if(!session.authenticated||!session.collection)throw new Error('로그인 정보를 불러오지 못했습니다.');
+      setWebConfigured(session.configured);setWebAuthenticated(true);setAccessCode('');
+      setState(s=>({...s,mode:'live',live:session.collection!}));resetFilters();setSettings(false);
+      setMessage(session.collection.characters.length?'저장된 캐릭터를 불러왔습니다.':'로그인 완료 · 동기화 버튼을 눌러 캐릭터를 불러오세요.');
+    }catch(e){setMessage(e instanceof Error?e.message:'로그인에 실패했습니다.');}
+    finally{lock.current=false;setBusy(false);}
+  }
+  async function signOutWeb(){
+    if(lock.current)return;
+    lock.current=true;setBusy(true);
+    try{await logoutWeb();clearWebSession();setSettings(false);setMessage('로그아웃했습니다.');}
+    catch(e){showWebError(e);}
+    finally{lock.current=false;setBusy(false);}
+  }
+  async function loadWeb(){
+    if(lock.current)return;lock.current=true;setBusy(true);setMessage('');
+    try{
+      const session=await getWebSession();setWebConfigured(session.configured);
+      if(!session.authenticated||!session.collection){clearWebSession();setSettings(true);return;}
+      setWebAuthenticated(true);setState(s=>({...s,mode:'live',live:session.collection!}));resetFilters();setSettings(false);setMessage('다른 기기의 변경 내용을 불러왔습니다.');
+    }catch(e){showWebError(e);}
+    finally{lock.current=false;setBusy(false);}
+  }
+  async function syncWeb(){
+    if(lock.current||!webAuthenticated)return;
+    lock.current=true;setBusy(true);setMessage('');setProgress('캐릭터 목록 조회 중…');
+    try{
+      const result=await refreshWeb();
+      let current=result.collection;
+      setState(s=>({...s,mode:'live',live:current}));resetFilters();setSettings(false);
+      const ids=current.characters.map(c=>c.id);const syncedAt=current.syncedAt;
+      let failed=0,done=0;
+      if(syncedAt){
+        for(let i=0;i<ids.length;i+=12){
+          const chunk=ids.slice(i,i+12);
+          setProgress('외형과 경험치 조회 중 · '+done+'/'+ids.length);
+          const part=await detailsWeb(chunk,syncedAt);
+          current=part.collection;failed+=part.failed;done+=chunk.length;
+          const latest=current;setState(s=>({...s,live:latest}));
+          // Stop sending detail requests if an entire batch failed, e.g. API quota.
+          if(part.failed===chunk.length){failed+=ids.length-done;break;}
+        }
+      }
+      setMessage(failed?'목록 '+ids.length+'명 완료 · 상세 정보 '+failed+'명 조회 실패 (다시 동기화 가능)':'캐릭터 '+ids.length+'명 연동 완료');
+    }catch(e){showWebError(e);}
+    finally{lock.current=false;setBusy(false);setProgress('');}
+  }
   async function sync(secret:string,connect=false){
     if(lock.current||Platform.OS==='web')return;
     if(!secret.trim()){setMessage('API Key를 먼저 등록해 주세요.');setSettings(true);return;}
@@ -237,7 +312,7 @@ function Pocket() {
           <Text style={{fontSize:wide?31:23,fontWeight:'800',color:'#FFFFFF'}}>{narrow?'내 캐릭터':'나의 캐릭터 컬렉션'}</Text>
           <Text style={{fontSize:13,color:p.heroText,lineHeight:19}}>{state.mode==='demo'?'내 계정의 캐릭터를 불러오기 전에 화면을 둘러보세요.':formatTime(state.live.syncedAt)+' 동기화'}</Text>
         </View>
-        <Pressable accessibilityRole="button" onPress={()=>state.mode==='live'&&key?sync(key):setSettings(true)} disabled={busy} style={{backgroundColor:'#E6EEDC',paddingVertical:11,paddingHorizontal:13,borderRadius:12,opacity:busy?.65:1}}>
+        <Pressable accessibilityRole="button" onPress={()=>state.mode==='live'?(Platform.OS==='web'?(webAuthenticated?syncWeb():setSettings(true)):(key?sync(key):setSettings(true))):setSettings(true)} disabled={busy} style={{backgroundColor:'#E6EEDC',paddingVertical:11,paddingHorizontal:13,borderRadius:12,opacity:busy?.65:1}}>
           <Text style={{fontSize:12,color:'#214C3D',fontWeight:'800'}}>{busy?'조회 중':state.mode==='demo'?'계정 연동':'동기화 ↻'}</Text>
         </Pressable>
       </View>
@@ -288,14 +363,26 @@ function Pocket() {
       </>}
       <Text style={{color:p.muted,fontSize:11,textAlign:'center',marginVertical:8}}>Maple Pocket · 개인용 비공식 도구 · Data based on NEXON Open API</Text>
     </ScrollView>
-    {!!active&&<Detail key={active.id} character={active} note={noteFor(collection,active.id)} p={p} onClose={()=>setSelected(null)} onSave={note=>{updateNote(active.id,note);setSelected(null);setMessage('캐릭터 정보를 저장했습니다.');}}/>}
-    {settings&&<Panel title="설정" p={p} onClose={()=>{setSettings(false);setConfirmDisconnect(false);}}>
+    {!!active&&<Detail key={active.id} character={active} note={noteFor(collection,active.id)} p={p} onClose={()=>setSelected(null)} onSave={async note=>{const ok=await updateNote(active.id,note);if(ok){setSelected(null);setMessage('캐릭터 정보를 저장했습니다.');}return ok;}}/>}
+    {settings&&<Panel title="설정" p={p} onClose={()=>{setSettings(false);setConfirmDisconnect(false);setAccessCode('');}}>
       <Text style={[styles.label,{color:p.ink}]}>화면 모드</Text>
-      <View style={styles.chips}><Chip p={p} label="예시 데이터" active={state.mode==='demo'} onPress={()=>switchMode('demo')}/>{key&&<Chip p={p} label="내 캐릭터" active={state.mode==='live'} onPress={()=>switchMode('live')}/>}</View>
+      <View style={styles.chips}><Chip p={p} label="예시 데이터" active={state.mode==='demo'} onPress={()=>switchMode('demo')}/>{(key||webAuthenticated)&&<Chip p={p} label="내 캐릭터" active={state.mode==='live'} onPress={()=>Platform.OS==='web'?loadWeb():switchMode('live')}/>}</View>
       <View style={{height:1,backgroundColor:p.border,marginVertical:5}}/>
       <Text style={{fontSize:18,fontWeight:'800',color:p.ink}}>NEXON Open API 연동</Text>
-      <Text style={{fontSize:13,color:p.muted,lineHeight:20}}>{Platform.OS==='web'?'PC 웹에서는 예시 데이터를 사용해 UI를 확인할 수 있습니다. 실제 API Key 등록과 연동은 모바일 앱에서 지원합니다.':'본인 계정으로 발급받은 API Key를 등록하면 모든 계정의 캐릭터 목록을 불러옵니다. 키는 모바일 기기의 보안 저장소에만 저장됩니다.'}</Text>
+      <Text style={{fontSize:13,color:p.muted,lineHeight:20}}>{Platform.OS==='web'?'웹과 Android 모바일 브라우저에서 개인 접속 코드로 로그인할 수 있습니다. 넥슨 API Key는 서버에서만 관리하며 실제 정보는 브라우저에 저장하지 않습니다.':'본인 계정으로 발급받은 API Key를 등록하면 모든 계정의 캐릭터 목록을 불러옵니다. 키는 모바일 기기의 보안 저장소에만 저장됩니다.'}</Text>
       <Pressable accessibilityRole="link" onPress={()=>Linking.openURL('https://openapi.nexon.com/game/maplestory/')}><Text style={{color:p.accent,fontWeight:'700',textDecorationLine:'underline'}}>NEXON Open API 발급 및 문서 열기</Text></Pressable>
+      {Platform.OS==='web'&&<>
+        {!webConfigured?<Text style={{color:p.warning,fontSize:13,lineHeight:20}}>웹 서버 연결이 아직 준비되지 않았습니다. 서버 환경 변수와 비공개 저장소를 설정한 뒤 다시 접속하세요.</Text>:webAuthenticated?<>
+          <Text style={{color:p.accent,fontSize:13,fontWeight:'700'}}>개인 계정 연결됨</Text>
+          <Button p={p} label="넥슨 데이터 동기화" onPress={syncWeb} disabled={busy}/>
+          <Button p={p} secondary label="다른 기기 변경 불러오기" onPress={loadWeb} disabled={busy}/>
+          <Button p={p} secondary label="로그아웃" onPress={signOutWeb} disabled={busy}/>
+        </>:<>
+          <Field p={p} secureTextEntry autoCapitalize="none" autoCorrect={false} value={accessCode} onChangeText={setAccessCode} placeholder="개인 접속 코드" accessibilityLabel="개인 접속 코드"/>
+          <Button p={p} label={busy?'로그인 중…':'로그인'} onPress={signInWeb} disabled={busy||!accessCode.trim()}/>
+        </>}
+        <Text style={{color:p.muted,fontSize:12,lineHeight:18}}>Android Chrome에서 브라우저 메뉴 → 홈 화면에 추가 또는 앱 설치를 선택하면 바로 실행할 수 있습니다.</Text>
+      </>}
       {Platform.OS!=='web'&&<>
         <Text style={{fontSize:13,color:p.muted}}>{key?'API Key 등록됨 · '+formatTime(state.live.syncedAt):'API Key 미등록'}</Text>
         <Field p={p} secureTextEntry autoCapitalize="none" autoCorrect={false} value={keyInput} onChangeText={setKeyInput} placeholder={key?'새 API Key 입력 (교체 시)':'API Key 입력'} accessibilityLabel="넥슨 API 키"/>
@@ -306,8 +393,8 @@ function Pocket() {
       </>}
       {!!(message||progress)&&<Text accessibilityLiveRegion="polite" style={{color:p.warning,fontSize:13,lineHeight:20}}>{progress||message}</Text>}
       <View style={{height:1,backgroundColor:p.border,marginVertical:5}}/>
-      <Text style={{fontSize:12,color:p.muted,lineHeight:18}}>캐릭터 정보는 넥슨 API의 반영 시점에 따라 실제 게임과 다를 수 있습니다. 30일이 지난 공식 API 캐시는 표시하지 않습니다. 개인 메모와 즐겨찾기는 기기에만 저장됩니다.</Text>
-      <Text style={{fontSize:12,color:p.muted}}>Maple Pocket 0.1.0</Text>
+      <Text style={{fontSize:12,color:p.muted,lineHeight:18}}>캐릭터 정보는 넥슨 API의 반영 시점에 따라 실제 게임과 다를 수 있습니다. 30일이 지난 공식 API 캐시는 표시하지 않습니다. {Platform.OS==='web'?'웹의 메모와 즐겨찾기는 비공개 서버 저장소에 저장됩니다.':'개인 메모와 즐겨찾기는 기기에만 저장됩니다.'}</Text>
+      <Text style={{fontSize:12,color:p.muted}}>Maple Pocket 0.2.0</Text>
     </Panel>}
   </SafeAreaView>;
 }

@@ -1,0 +1,10 @@
+import { readFile, writeFile, copyFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
+const files=['manifest.webmanifest','icon-192.png','icon-512.png','sw.js','register-sw.js'];
+for (const file of files) await copyFile(resolve('public',file),resolve('dist',file));
+const path=resolve('dist/index.html');
+let html=await readFile(path,'utf8');
+html=html.replace(/<html[^>]*>/,'<html lang="ko">');
+html=html.replace(/<title>.*?<\/title>/s,'<title>Maple Pocket</title>');
+html=html.replace('</head>', '<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#214c3d"><meta name="robots" content="noindex,nofollow"><link rel="icon" href="/icon-192.png"><script defer src="/register-sw.js"></script></head>');
+await writeFile(path,html);

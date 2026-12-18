@@ -2,12 +2,22 @@
   "expo": {
     "name": "Maple Pocket",
     "slug": "maple-pocket",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "orientation": "default",
     "userInterfaceStyle": "automatic",
-    "android": {"package": "com.maplepocket.app"},
-    "ios": {"bundleIdentifier": "com.maplepocket.app"},
-    "web": {"bundler": "metro"},
-    "plugins": ["expo-secure-store", "expo-sqlite"]
+    "android": {
+      "package": "com.maplepocket.app"
+    },
+    "ios": {
+      "bundleIdentifier": "com.maplepocket.app"
+    },
+    "web": {
+      "bundler": "metro"
+    },
+    "plugins": [
+      "expo-secure-store",
+      "expo-sqlite"
+    ],
+    "icon": "./public/icon-512.png"
   }
 }

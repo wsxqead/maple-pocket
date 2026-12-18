@@ -38,6 +38,41 @@ test('mobile filter, favorite and dark theme; web does not expose key entry',asy
   await page.getByRole('button',{name:'다크',exact:true}).click();
   await expect(page.getByRole('button',{name:'라이트',exact:true})).toBeVisible();
   await page.getByRole('button',{name:'설정',exact:true}).click();
-  await expect(page.getByText('실제 API Key 등록과 연동은 모바일 앱에서 지원합니다.',{exact:false})).toBeVisible();
+  await expect(page.getByText('넥슨 API Key는 서버에서만 관리하며',{exact:false})).toBeVisible();
   await expect(page.getByLabel('넥슨 API 키')).toHaveCount(0);
+});
+
+test('authenticated web: real flow against fake Nexon, cross-device notes, logout and private storage', async ({browser})=>{
+  const first=await browser.newContext({viewport:{width:1200,height:850}});
+  const second=await browser.newContext({viewport:{width:390,height:844}});
+  const a=await first.newPage(),b=await second.newPage();
+  async function login(page:typeof a){
+    await page.goto('/');
+    await page.getByRole('button',{name:'계정 연동',exact:true}).click();
+    await page.getByLabel('개인 접속 코드').fill('TEST_ONLY_MAPLE_ACCESS_CODE_DO_NOT_USE_123456');
+    await page.getByRole('button',{name:'로그인',exact:true}).click();
+    await expect(page.getByText('MY COLLECTION · 내 캐릭터')).toBeVisible();
+  }
+  await login(a);
+  await a.getByRole('button',{name:'동기화 ↻',exact:true}).click();
+  await expect(a.getByText('캐릭터 2명 연동 완료',{exact:true})).toBeVisible();
+  await a.getByRole('button',{name:'연동테스트 상세 정보'}).click();
+  await a.getByLabel('관리용 별칭').fill('동기화된 별칭');
+  await a.getByLabel('개인 메모').fill('다른 기기에서도 표시');
+  await a.getByRole('button',{name:'저장하기'}).click();
+  await expect(a.getByText('동기화된 별칭',{exact:true})).toBeVisible();
+  await login(b);
+  await expect(b.getByText('동기화된 별칭',{exact:true})).toBeVisible();
+  await b.reload();
+  await expect(b.getByText('동기화된 별칭',{exact:true})).toBeVisible();
+  const persisted=await b.evaluate(()=>JSON.stringify(localStorage));
+  expect(persisted).not.toContain('동기화된 별칭');
+  expect(persisted).not.toContain('TEST_ONLY_MAPLE_ACCESS_CODE');
+  await b.getByRole('button',{name:'설정',exact:true}).click();
+  await b.getByRole('button',{name:'로그아웃',exact:true}).click();
+  await expect(b.getByText('DEMO · 예시 데이터')).toBeVisible();
+  await expect(b.getByText('동기화된 별칭',{exact:true})).toHaveCount(0);
+  await b.reload();
+  await expect(b.getByText('DEMO · 예시 데이터')).toBeVisible();
+  await first.close();await second.close();
 });
